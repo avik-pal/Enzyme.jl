@@ -37,18 +37,18 @@ end
 # end
 
 function only!(tt::TypeTree, offset::Integer)
-    API.EnzymeTypeTreeOnlyEq(tt, offset)
+    return API.EnzymeTypeTreeOnlyEq(tt, offset)
 end
 
 function data0!(tt::TypeTree)
-    API.EnzymeTypeTreeData0Eq(tt)
+    return API.EnzymeTypeTreeData0Eq(tt)
 end
 
 function canonicalize!(tt::TypeTree, size, dl)
-    API.EnzymeTypeTreeCanonicalizeInPlace(tt, size, dl)
+    return API.EnzymeTypeTreeCanonicalizeInPlace(tt, size, dl)
 end
 function shift!(tt::TypeTree, dl, offset, maxSize, addOffset)
-    API.EnzymeTypeTreeShiftIndiciesEq(tt, dl, offset, maxSize, addOffset)
+    return API.EnzymeTypeTreeShiftIndiciesEq(tt, dl, offset, maxSize, addOffset)
 end
 
 function merge!(dst::TypeTree, src::TypeTree; consume = true)
@@ -62,8 +62,14 @@ end
 @inline function typetree_primitive(t)
     return nothing
 end
-@inline function typetree_primitive(::Type{T}) where {T<:Integer}
-    return API.DT_Integer
+@inline function typetree_primitive(::Type{Union{}})
+    return nothing
+end
+@inline function typetree_primitive(::Type{T}) where {T <: Integer}
+    return Base.isprimitivetype(T) ? API.DT_Integer : nothing
+end
+@inline function typetree_primitive(::Type{T}) where {T <: Enum}
+    return Base.isprimitivetype(T) ? API.DT_Integer : nothing
 end
 @inline function typetree_primitive(::Type{Char})
     return API.DT_Integer
@@ -77,6 +83,11 @@ end
 @inline function typetree_primitive(::Type{Float64})
     return API.DT_Double
 end
+@static if VERSION >= v"1.11-"
+    @inline function typetree_primitive(::Type{Core.BFloat16})
+        return API.DT_BFloat16
+    end
+end
 
 
 @static if VERSION >= v"1.11-"
@@ -87,10 +98,25 @@ end
 
 const TypeTreeEmptyPointers = (BigFloat, Any, Symbol, Union{})
 
+"""
+    get_offsets(T)
+
+Return the description of a value of type `T` for the type analysis of Enzyme.
+The result is a collection of `(type, offset)` pairs. Each pair tells that the data at the
+byte `offset` has the concrete type `type`, an `API.CConcreteType`. Examples are
+`API.DT_Pointer` and `API.DT_Double`.
+
+For a struct, the result has the pairs of each field. A field that Julia does not store
+inline is a pointer.
+
+For some types the result is one pointer at offset 0, and `get_offsets` does not look at
+the fields. Examples are `String` and `DataType`. See [`is_reference_typetree`](@ref).
+"""
 function get_offsets(@nospecialize(T::Type))
-    for sT in (Integer, TypeTreePrimitives...)
-        if T <: sT
-            return ((typetree_primitive(T), 0),)
+    if Base.isprimitivetype(T)
+        p = typetree_primitive(T)
+        if p !== nothing
+            return ((p, 0),)
         end
     end
     for sT in (DataType, AbstractString)
@@ -106,12 +132,16 @@ function get_offsets(@nospecialize(T::Type))
     @static if VERSION < v"1.11-"
         TypeTreePtrs = (Core.SimpleVector, Ptr, Core.LLVMPtr, Array)
     else
-        TypeTreePtrs = (Core.SimpleVector, Ptr, Core.LLVMPtr, Array, GenericMemory)
+        TypeTreePtrs = (Core.SimpleVector, Ptr, Core.LLVMPtr, GenericMemory)
     end
     for sT in TypeTreePtrs
         if T <: sT
             return ((API.DT_Pointer, 0),)
         end
+    end
+
+    if Base.isabstracttype(T) || T isa UnionAll || (T isa Union && !allocatedinline(T))
+        return ((API.DT_Pointer, 0),)
     end
 
     @assert !(T <: AbstractFloat)
@@ -120,10 +150,25 @@ function get_offsets(@nospecialize(T::Type))
         return ()
     end
 
-    results = Tuple{API.CConcreteType,Int}[]
-    for f = 1:fieldcount(T)
+    results = Tuple{API.CConcreteType, Int}[]
+    for f in 1:fieldcount(T)
         offset = fieldoffset(T, f)
         subT = typed_fieldtype(T, f)
+
+        if subT isa Union && allocatedinline(subT)
+            # The bytes of whichever member is live, then a selector byte.
+            fsize = Int(Base.DataTypeFieldDesc(T)[f].size)
+            rmT = remove_nothing_from_union_type(subT)
+            if !(rmT isa Union)
+                for (sT, sO) in get_offsets(rmT)
+                    push!(results, (sT, sO + offset))
+                end
+            elseif fsize > 1
+                push!(results, (API.DT_Unknown, offset))
+            end
+            push!(results, (API.DT_Integer, offset + fsize - 1))
+            continue
+        end
 
         if !allocatedinline(subT) || subT isa UnionAll || subT isa Union || subT == Union{}
             push!(results, (API.DT_Pointer, offset))
@@ -137,9 +182,92 @@ function get_offsets(@nospecialize(T::Type))
     return results
 end
 
-function to_fullmd(@nospecialize(T::Type), offset::Int, lim::Int)
-    mds = LLVM.Metadata[]
+"""
+    is_reference_typetree(T)
+
+Whether [`get_offsets`](@ref) describes a `T` as a single pointer without looking at
+its fields, i.e. as a reference to the object rather than as its contents.
+"""
+function is_reference_typetree(@nospecialize(T::Type))
+    T <: DataType && return true
+    T <: AbstractString && return true
+    T <: Core.SimpleVector && return true
+    @static if VERSION < v"1.11-"
+        T <: Array && return true
+    else
+        T <: GenericMemory && return true
+    end
+    for sT in TypeTreeEmptyPointers
+        T == sT && return true
+    end
+    return false
+end
+
+function push_offset_md!(mds::Vector{LLVM.Metadata}, sT::API.CConcreteType, rel_off::Int)
+    if sT == API.DT_Pointer
+        push!(mds, LLVM.MDString("Pointer"))
+    elseif sT == API.DT_Integer
+        push!(mds, LLVM.MDString("Integer"))
+    elseif sT == API.DT_Unknown
+        push!(mds, LLVM.MDString("Unknown"))
+    elseif sT == API.DT_Half
+        push!(mds, LLVM.MDString("Float@half"))
+    elseif sT == API.DT_Float
+        push!(mds, LLVM.MDString("Float@float"))
+    elseif sT == API.DT_BFloat16
+        push!(mds, LLVM.MDString("Float@bf16"))
+    elseif sT == API.DT_Double
+        push!(mds, LLVM.MDString("Float@double"))
+    else
+        @assert false
+    end
+    push!(mds, LLVM.Metadata(LLVM.ConstantInt(rel_off)))
+    return nothing
+end
+
+"""
+    to_fullmd(world, T, offset, lim)
+
+Construct the full type metadata of `T` for the bytes from `offset` to `lim`.
+
+Packages can add methods to `get_offsets`. Thus `to_fullmd` calls `get_offsets` in `world`.
+See [`typetree_in_world`](@ref).
+"""
+function to_fullmd(world::UInt, @nospecialize(T::Type), offset::Int, lim::Int)
+    return fullmd_entries_to_md(fullmd_entries(world, T, offset, lim))
+end
+
+"""
+    to_fullmd(world, ET, offset, lim, sz_et)
+
+Construct the full type metadata for `lim` bytes starting at byte `offset` (`0 <= offset < sz_et`)
+within a contiguous sequence of inline elements of type `ET` with byte stride `sz_et`.
+"""
+function to_fullmd(world::UInt, @nospecialize(ET::Type), offset::Int, lim::Int, sz_et::Int)
+    return fullmd_entries_to_md(fullmd_entries(world, ET, offset, lim, sz_et))
+end
+
+const OffsetEntry = Tuple{API.CConcreteType, Int}
+const OffsetCollection = Union{Tuple{}, Tuple{OffsetEntry}, Vector{OffsetEntry}}
+
+function _get_offsets_typed(@nospecialize(T::Type))::OffsetCollection
     offs = get_offsets(T)
+    if offs isa OffsetCollection
+        return offs
+    end
+    return OffsetEntry[(sT::API.CConcreteType, Int(sO)) for (sT, sO) in offs]
+end
+
+"""
+    fullmd_entries(world, T, offset, lim)
+    fullmd_entries(world, ET, offset, lim, sz_et)
+
+The `(type, offset)` entries of the corresponding [`to_fullmd`](@ref) method, with
+offsets relative to `offset`.
+"""
+function fullmd_entries(world::UInt, @nospecialize(T::Type), offset::Int, lim::Int)
+    entries = OffsetEntry[]
+    offs = Core._call_in_world_total(world, _get_offsets_typed, T)::OffsetCollection
 
     minoff = -1
     for (sT, sO) in offs
@@ -159,22 +287,57 @@ function to_fullmd(@nospecialize(T::Type), offset::Int, lim::Int)
         if sO >= lim + offset
             continue
         end
-        if sT == API.DT_Pointer
-            push!(mds, LLVM.MDString("Pointer"))
-        elseif sT == API.DT_Integer
-            push!(mds, LLVM.MDString("Integer"))
-        elseif sT == API.DT_Half
-            push!(mds, LLVM.MDString("Float@half"))
-        elseif sT == API.DT_Float
-            push!(mds, LLVM.MDString("Float@float"))
-        elseif sT == API.DT_BFloat16
-            push!(mds, LLVM.MDString("Float@bfloat16"))
-        elseif sT == API.DT_Double
-            push!(mds, LLVM.MDString("Float@double"))
+        push!(entries, (sT, max(0, sO - offset)))
+    end
+    return entries
+end
+
+function fullmd_entries(world::UInt, @nospecialize(ET::Type), offset::Int, lim::Int, sz_et::Int)
+    entries = OffsetEntry[]
+    offs = Core._call_in_world_total(world, _get_offsets_typed, ET)::OffsetCollection
+    isempty(offs) && return entries
+
+    end_off = offset + lim
+    nel = cld(end_off, sz_et)
+
+    minoff = -1
+    for (_, sO) in offs
+        if sO >= offset
+            if sO == offset
+                minoff = sO
+            end
         else
-            @assert false
+            minoff = max(minoff, sO)
         end
-        push!(mds, LLVM.Metadata(LLVM.ConstantInt(max(0, sO - offset))))
+    end
+
+    for (sT, sO) in offs
+        if sO != minoff && sO < offset
+            continue
+        end
+        if sO >= end_off
+            continue
+        end
+        push!(entries, (sT, max(0, sO - offset)))
+    end
+
+    for elem_idx in 1:(nel - 1)
+        base_off = elem_idx * sz_et
+        for (sT, sO) in offs
+            pos = base_off + sO
+            if pos >= end_off
+                continue
+            end
+            push!(entries, (sT, pos - offset))
+        end
+    end
+    return entries
+end
+
+function fullmd_entries_to_md(entries::Vector{Tuple{API.CConcreteType, Int}})
+    mds = LLVM.Metadata[]
+    for (sT, off) in entries
+        push_offset_md!(mds, sT, off)
     end
     return LLVM.MDNode(mds)
 end
@@ -193,7 +356,7 @@ function to_md(tt::TypeTree, ctx)
     )
 end
 
-const TypeTreeTable = IdDict{Any,Union{Nothing,TypeTree}}
+const TypeTreeTable = IdDict{Any, Union{Nothing, TypeTree}}
 
 """
     function typetree(T, ctx, dl, seen=TypeTreeTable())
@@ -218,9 +381,23 @@ function typetree(@nospecialize(T::Type), ctx, dl, seen = TypeTreeTable())
     return tree::TypeTree
 end
 
-function typetree_inner(::Type{<:Integer}, ctx, dl, seen::TypeTreeTable)
-    return TypeTree(API.DT_Integer, -1, ctx)
+"""
+    typetree_in_world(world, T, ctx, dl, seen=TypeTreeTable())
+
+Call [`typetree`](@ref) in `world`, usually the world of the compilation.
+
+Packages can add methods to `typetree_inner` (for example, in a package extension). The
+compiler runs in a generator, in the world in which Enzyme defined the generated function.
+That world is older than the world of these methods. Thus plain dispatch does not find them.
+
+In a generator, `Base.invoke_in_world` does not change the world. Thus use
+`Core._call_in_world_total`, which changes the world also in a generator. The recursive
+calls to `typetree` in `typetree_inner` then also dispatch in `world`.
+"""
+function typetree_in_world(world::UInt, @nospecialize(T::Type), ctx, dl, seen::TypeTreeTable = TypeTreeTable())
+    return Core._call_in_world_total(world, typetree, T, ctx, dl, seen)::TypeTree
 end
+
 for sT in TypeTreePrimitives
     @eval function typetree_inner(::Type{$sT}, ctx, dl, seen::TypeTreeTable)
         return TypeTree($(typetree_primitive(sT)), -1, ctx)
@@ -242,22 +419,27 @@ end
 
 function typetree_inner(::Type{Core.SimpleVector}, ctx, dl, seen::TypeTreeTable)
     tt = TypeTree()
-    for i = 0:(sizeof(Csize_t)-1)
+    for i in 0:(sizeof(Csize_t) - 1)
         merge!(tt, TypeTree(API.DT_Integer, i, ctx))
     end
     return tt
 end
 
 function typetree_inner(
-    ::Type{<:Union{Ptr{T},Core.LLVMPtr{T}}},
-    ctx,
-    dl,
-    seen::TypeTreeTable,
-) where {T}
+        ::Type{<:Union{Ptr{T}, Core.LLVMPtr{T}}},
+        ctx,
+        dl,
+        seen::TypeTreeTable,
+    ) where {T}
     tt = copy(typetree(T == UInt8 ? Nothing : T, ctx, dl, seen))
-    if !allocatedinline(T) && Base.isconcretetype(T)
+    @static if Base.USE_GPL_LIBS
+        cholmod_exception = T != SparseArrays.LibSuiteSparse.cholmod_dense_struct && T != SparseArrays.LibSuiteSparse.cholmod_sparse_struct && T != SparseArrays.LibSuiteSparse.cholmod_factor_struct
+    else
+        cholmod_exception = true
+    end
+    if !allocatedinline(T) && Base.isconcretetype(T) && cholmod_exception
         merge!(tt, TypeTree(API.DT_Pointer, ctx))
-        only!(tt, 0)
+        only!(tt, -1)
     end
     merge!(tt, TypeTree(API.DT_Pointer, ctx))
     only!(tt, -1)
@@ -269,6 +451,11 @@ end
         offset = 0
 
         tt = copy(typetree(Ptr{T}, ctx, dl, seen))
+        if !allocatedinline(T) && T != Union{}
+            st0 = TypeTree(API.DT_Pointer, -1, ctx)
+            only!(st0, -1)
+            merge!(tt, st0)
+        end
         shift!(tt, dl, 0, sizeof(Int), offset)
 
         offset += sizeof(Ptr{Cvoid})
@@ -278,45 +465,52 @@ end
             sizeofstruct += sizeof(Csize_t)
         end
 
-        for i = offset:(sizeofstruct-1)
+        for i in offset:(sizeofstruct - 1)
             merge!(tt, TypeTree(API.DT_Integer, i, ctx))
         end
         return tt
     end
 else
     function typetree_inner(
-        ::Type{<:GenericMemory{kind,T}},
-        ctx,
-        dl,
-        seen::TypeTreeTable,
-    ) where {kind,T}
+            ::Type{<:GenericMemory{kind, T}},
+            ctx,
+            dl,
+            seen::TypeTreeTable,
+        ) where {kind, T}
         tt = copy(typetree(Ptr{T}, ctx, dl, seen))
-        shift!(tt, dl, 0, sizeof(Int), sizeof(Csize_t))
 
-        for i = 0:(sizeof(Csize_t)-1)
+        if !allocatedinline(T) && T != Union{}
+            st0 = TypeTree(API.DT_Pointer, -1, ctx)
+            only!(st0, -1)
+            merge!(tt, st0)
+        end
+
+        shift!(tt, dl, 0, sizeof(Int), sizeof(Csize_t))
+        for i in 0:(sizeof(Csize_t) - 1)
             merge!(tt, TypeTree(API.DT_Integer, i, ctx))
         end
+
         return tt
     end
 
     function typetree_inner(
-        AT::Type{<:GenericMemoryRef{kind,T}},
-        ctx,
-        dl,
-        seen::TypeTreeTable,
-    ) where {kind,T}
-        tt = copy(typetree(Ptr{T}, ctx, dl, seen))
+            AT::Type{<:GenericMemoryRef{kind, T}},
+            ctx,
+            dl,
+            seen::TypeTreeTable,
+        ) where {kind, T}
+        tt = copy(typetree(typed_fieldtype(AT, 1), ctx, dl, seen))
         shift!(tt, dl, 0, sizeof(Int), 0)
 
-        for f = 2:fieldcount(AT)
+        for f in 2:fieldcount(AT)
             offset = fieldoffset(AT, f)
             subT = typed_fieldtype(AT, f)
-            
+
             subtree = copy(typetree(subT, ctx, dl, seen))
 
             # Allocated inline so adjust first path
             if allocatedinline(subT)
-                shift!(subtree, dl, 0, sizeof(subT), offset)
+                shift!(subtree, dl, 0, Core.sizeof(subT), offset)
             else
                 Enzyme.merge!(subtree, TypeTree(API.DT_Pointer, ctx))
                 only!(subtree, offset)
@@ -324,7 +518,7 @@ else
 
             Enzyme.merge!(tt, subtree)
         end
-        canonicalize!(tt, sizeof(AT), dl)
+        canonicalize!(tt, Core.sizeof(AT), dl)
 
         return tt
     end
@@ -337,16 +531,20 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
         return TypeTree()
     end
 
+    if Base.isprimitivetype(T) && (T <: Integer || T <: Enum)
+        return TypeTree(API.DT_Integer, -1, ctx)
+    end
+
     if T === Tuple
         return TypeTree()
     end
 
-    if is_concrete_tuple(T) && any(T2 isa Core.TypeofVararg for T2 in T.parameters)
+    if is_concrete_tuple(T) && any(T2 isa Core.TypeofVararg for T2 in (T.parameters::Core.SimpleVector))
         return TypeTree()
     end
 
     if T <: AbstractFloat
-        throw(AssertionError("Unknown floating point type $T"))
+        throw(AssertionError(lazy"Unknown floating point type $T"))
     end
 
     try
@@ -376,15 +574,30 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
 
     desc = Base.DataTypeFieldDesc(T)
 
-    for f = 1:fieldcount(T)
-        offset = fieldoffset(T, f)
+    for f in 1:fieldcount(T)
+        offset = Int(fieldoffset(T, f))
         subT = typed_fieldtype(T, f)
+
+        endbytes = offset + Int(desc[f].size)
+        nextbytes = if f == fieldcount(T)
+            Int(Core.sizeof(T))
+        else
+            Int(fieldoffset(T, f + 1))
+        end
+
+        # Fill in padding gaps with Anything, unless subT was a primitive integer or Enum
+        padding_T =
+            (Base.isprimitivetype(subT) && (subT <: Integer || subT <: Enum)) ? API.DT_Integer :
+            API.DT_Anything
+        for i in endbytes:(nextbytes - 1)
+            merge!(tt, TypeTree(padding_T, i, ctx))
+        end
 
         if !desc[f].isptr && subT isa Union
             rmT = remove_nothing_from_union_type(subT)
             if !(rmT isa Union)
                 subtree = copy(typetree(rmT, ctx, dl, seen))
-                shift!(subtree, dl, 0, sizeof(rmT), offset)
+                shift!(subtree, dl, 0, Core.sizeof(rmT), offset)
                 merge!(tt, subtree)
             end
             subtree = copy(typetree(UInt8, ctx, dl, seen))
@@ -401,12 +614,12 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
             # FIXME: Handle union
             continue
         end
-        
+
         subtree = copy(typetree(subT, ctx, dl, seen))
 
         # Allocated inline so adjust first path
         if !desc[f].isptr
-            shift!(subtree, dl, 0, sizeof(subT), offset)
+            shift!(subtree, dl, 0, Core.sizeof(subT), offset)
         else
             merge!(subtree, TypeTree(API.DT_Pointer, ctx))
             only!(subtree, offset)
@@ -414,7 +627,8 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
 
         merge!(tt, subtree)
     end
-    canonicalize!(tt, sizeof(T), dl)
+
+    canonicalize!(tt, Core.sizeof(T), dl)
     return tt
 end
 
