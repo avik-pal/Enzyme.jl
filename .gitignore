@@ -5,8 +5,16 @@
 lib/EnzymeCore/Manifest.toml
 /Manifest-v*.toml
 /test/Manifest.toml
+/test/Manifest-v*.toml
 /docs/Manifest.toml
+/docs/Manifest-v*.toml
+/docs/**/Manifest.toml
 /docs/build/
 /docs/src/generated/
+/docs/src/release-notes/
 test/integration/**/Manifest.toml
 .vscode
+.CondaPkg
+array.txt
+
+/deps/bindings/Manifest*.toml
